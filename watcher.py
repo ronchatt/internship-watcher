@@ -14,11 +14,15 @@ supplied through an ignored runtime overlay. Notification state and generated
 reports live under state/. Email uses credentials from environment variables.
 """
 
+import argparse
+import hashlib
 import json
 import os
 import re
 import smtplib
+import ssl
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from email.utils import parsedate_to_datetime
@@ -33,6 +37,9 @@ CONFIG_FILE = os.environ.get("CONFIG_FILE", "config.json")
 PRIVATE_CONFIG_FILE = os.environ.get("PRIVATE_CONFIG_FILE", "config.private.json")
 SEEN_FILE = os.environ.get("SEEN_FILE", "state/seen_jobs.json")
 TIMEOUT = 15
+OUTBOX_KEY = "__watcher_mail_outbox_v1__"
+MAX_SENDS_PER_RUN = 10
+MAX_UNCERTAIN_ATTEMPTS = 2
 # A browser-like User-Agent reduces the chance Workday's bot filter blocks us.
 HEADERS = {
     "User-Agent": (
@@ -55,9 +62,34 @@ def load_json(path, default):
 
 
 def save_json(path, data):
+    """Publish a complete JSON state atomically, never a partial write."""
     _ensure_parent(path)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                         dir=os.path.dirname(path) or ".",
+                                         delete=False) as output:
+            tmp = output.name
+            json.dump(data, output, indent=2, ensure_ascii=False)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(tmp, path)
+    finally:
+        if tmp is not None and os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def load_seen_state():
+    """Missing legacy state is normal; corrupted notification state is not."""
+    try:
+        with open(SEEN_FILE, encoding="utf-8") as source:
+            seen = json.load(source)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(seen, dict):
+        raise ValueError("Watcher state must be a JSON object")
+    pending_mail(seen)  # Fail closed rather than silently dropping an invalid queue.
+    return seen
 
 
 def _ensure_parent(path):
@@ -1507,27 +1539,150 @@ def build_new_match_email_batches(grouped, lower_tier_limit=25, batch_size=50):
     return batches
 
 
-def send_email(subject, html):
+class MailDeliveryError(RuntimeError):
+    """Sanitized SMTP failure: do not log response bodies or addresses."""
+
+    def __init__(self, reason, *, uncertain=False):
+        super().__init__(reason)
+        self.uncertain = uncertain
+
+
+def _notification_id(subject, html):
+    return hashlib.sha256(json.dumps([subject, html], ensure_ascii=False).encode()).hexdigest()
+
+
+def pending_mail(state):
+    queue = state.get(OUTBOX_KEY, [])
+    if not isinstance(queue, list):
+        raise ValueError("Invalid watcher outbox")
+    ids = set()
+    for item in queue:
+        if (not isinstance(item, dict)
+                or not isinstance(item.get("subject"), str)
+                or not isinstance(item.get("html"), str)
+                or item.get("id") != _notification_id(item["subject"], item["html"])
+                or type(item.get("uncertain_attempts", 0)) is not int
+                or item.get("uncertain_attempts", 0) < 0
+                or item["id"] in ids):
+            raise ValueError("Invalid watcher outbox entry")
+        ids.add(item["id"])
+    return queue
+
+
+def stage_state(state, messages):
+    """Watch history and every intended notification share one checkpoint."""
+    queue = list(pending_mail(state))
+    ids = {item["id"] for item in queue}
+    for subject, html in messages:
+        ident = _notification_id(subject, html)
+        if ident not in ids:
+            queue.append({"id": ident, "subject": subject, "html": html})
+            ids.add(ident)
+    if queue:
+        state[OUTBOX_KEY] = queue
+    else:
+        state.pop(OUTBOX_KEY, None)
+    save_json(SEEN_FILE, state)
+    print(f"Pending notification batches: {len(queue)}")
+
+
+def _pre_delivery_transient(err):
+    if isinstance(err, ssl.SSLCertVerificationError):
+        return False
+    if isinstance(err, smtplib.SMTPResponseException):
+        return 400 <= err.smtp_code < 500
+    return isinstance(err, (smtplib.SMTPServerDisconnected, OSError))
+
+
+def send_email(subject, html, *, message_id=None):
     host = os.environ.get("SMTP_HOST") or "smtp.gmail.com"
-    port = int(os.environ.get("SMTP_PORT") or "465")
     user = os.environ.get("SMTP_USERNAME")
     password = os.environ.get("SMTP_PASSWORD")
     to_addr = os.environ.get("EMAIL_TO") or user
-
     if not (user and password and to_addr):
-        print("ERROR: set SMTP_USERNAME, SMTP_PASSWORD, and EMAIL_TO.", file=sys.stderr)
-        sys.exit(1)
+        raise MailDeliveryError("SMTP settings incomplete")
+    try:
+        port = int(os.environ.get("SMTP_PORT") or "465")
+        if not 1 <= port <= 65535:
+            raise ValueError
+    except ValueError:
+        raise MailDeliveryError("Invalid SMTP port") from None
 
     msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
     msg["From"] = user
     msg["To"] = to_addr
+    if message_id:
+        msg["Message-ID"] = f"<{message_id}@internship-watcher.invalid>"
     msg.attach(MIMEText(html, "html", "utf-8"))
+    wire = msg.as_string()
+    tls = ssl.create_default_context()
 
-    with smtplib.SMTP_SSL(host, port, timeout=TIMEOUT) as server:
-        server.login(user, password)
-        server.sendmail(user, [to_addr], msg.as_string())
-    print(f"Email sent to {to_addr}: {subject}")
+    for attempt in range(2):
+        server = None
+        phase = "connect"
+        try:
+            server = smtplib.SMTP_SSL(host, port, timeout=TIMEOUT, context=tls)
+            phase = "login"
+            server.login(user, password)
+            phase = "send"
+            refused = server.sendmail(user, [to_addr], wire)
+            if refused:
+                raise MailDeliveryError("SMTP refused the configured recipient")
+        except (smtplib.SMTPException, OSError) as e:
+            if phase in ("connect", "login") and attempt == 0 and _pre_delivery_transient(e):
+                print(f"Transient SMTP {phase} failure before delivery; retrying once.")
+                time.sleep(2)
+                continue
+            code = getattr(e, "smtp_code", None)
+            suffix = f", status {code}" if isinstance(code, int) else ""
+            uncertain = phase == "send" and not isinstance(e, (
+                smtplib.SMTPResponseException, smtplib.SMTPRecipientsRefused,
+                smtplib.SMTPNotSupportedError))
+            note = "; acceptance may be unknown" if uncertain else ""
+            raise MailDeliveryError(f"SMTP {phase} failed ({type(e).__name__}{suffix}{note})",
+                                    uncertain=uncertain) from None
+        finally:
+            if server is not None:
+                # The DATA response, not a subsequent QUIT, determines acceptance.
+                try:
+                    server.close()
+                except (smtplib.SMTPException, OSError):
+                    pass
+        break
+    print("Notification accepted by the SMTP server.")
+
+
+def deliver_pending_mail(*, retry_uncertain=False):
+    state = load_seen_state()
+    queued = pending_mail(state)
+    needs_review = [m for m in queued if m.get("uncertain_attempts", 0) >= MAX_UNCERTAIN_ATTEMPTS]
+    eligible = queued if retry_uncertain else [m for m in queued if m not in needs_review]
+    if needs_review and not retry_uncertain:
+        print(f"::warning title=Notification delivery needs review::{len(needs_review)} "
+              "batches retained after repeated uncertain SMTP outcomes. "
+              "Check the dedicated inbox before choosing manual retry.")
+    for item in eligible[:MAX_SENDS_PER_RUN]:
+        try:
+            send_email(item["subject"], item["html"], message_id=item["id"])
+        except MailDeliveryError as error:
+            if error.uncertain:
+                item["uncertain_attempts"] = item.get("uncertain_attempts", 0) + 1
+                save_json(SEEN_FILE, state)
+                if item["uncertain_attempts"] >= MAX_UNCERTAIN_ATTEMPTS:
+                    print("::warning title=Notification quarantined::One batch is retained "
+                          "for manual review after repeated uncertain SMTP outcomes.")
+            raise
+        remaining = [m for m in pending_mail(state) if m["id"] != item["id"]]
+        if remaining:
+            state[OUTBOX_KEY] = remaining
+        else:
+            state.pop(OUTBOX_KEY, None)
+        save_json(SEEN_FILE, state)
+    remaining_count = len(pending_mail(state))
+    print(f"Pending notification batches after delivery: {remaining_count}")
+    if remaining_count and os.environ.get("GITHUB_ACTIONS") == "true":
+        print("::warning title=Pending notification backlog::More staged batches remain.")
 
 
 # ----------------------------- open-roles report --------------------------- #
@@ -1840,7 +1995,7 @@ def _digest_group(name):
     return "programs"
 
 
-def send_weekly_digest():
+def stage_weekly_digest():
     """Sunday email. Two halves:
       1) LIVE -- competition/program pages that CHANGED this week (i.e. an
          application probably just opened), discovered by run_digest_sweep.
@@ -1848,7 +2003,7 @@ def send_weekly_digest():
     Deliberately excludes internship postings because those run through the
     normal watcher and notification state."""
     config = load_config() or {}
-    seen = canonicalize_seen_state(load_json(SEEN_FILE, {}) or {})
+    seen = canonicalize_seen_state(load_seen_state())
 
     changed, new_seen = [], seen
     try:
@@ -1938,19 +2093,17 @@ def send_weekly_digest():
         "alerts run separately.</p>"
     )
 
-    send_email(
+    stage_state(new_seen, [(
         "[Watcher] Weekly competitions digest"
         + (f" - {len(changed)} page(s) changed" if changed else ""),
         "\n".join(parts),
-    )
-    save_json(SEEN_FILE, new_seen)
-    print(f"Digest sent; state saved ({len(new_seen)} keys).")
+    )])
 
 
 # ----------------------------- main ---------------------------------------- #
-def main():
+def stage_watcher():
     if os.environ.get("DIGEST_MODE") == "1":
-        send_weekly_digest()
+        stage_weekly_digest()
         return
 
     config = load_config()
@@ -1967,8 +2120,8 @@ def main():
     disabled_prefixes = tuple(source_policy.get("disabled_name_prefixes", []))
     # Normalize legacy/locale-variant URLs before comparing this sweep so a
     # different ATS presentation cannot masquerade as a newly opened role.
-    seen = canonicalize_seen_state(load_json(SEEN_FILE, {}) or {})
-    first_run = len(seen) == 0
+    seen = canonicalize_seen_state(load_seen_state())
+    first_run = not any(key != OUTBOX_KEY for key in seen)
 
     current = {}        # key -> job (everything relevant right now)
     grouped_new = {}    # firm -> [jobs] (relevant AND not seen before)
@@ -2108,16 +2261,17 @@ def main():
         new_seen[gkey] = {"title": rec["job"]["title"], "url": rec["job"].get("url", ""),
                           "signature": job_signature(rec["job"])}
 
+    messages = []
     if first_run:
         grouped = {}
         for gkey, rec in current.items():
             grouped.setdefault(rec["src"], []).append(rec["job"])
         if grouped and config.get("notifications", {}).get("notify_on_first_run", False):
-            send_email(
+            messages.append((
                 f"[Internship Watcher] Baseline: {len(current)} open role(s)",
                 build_email_html(grouped, baseline=True, filters=filters,
                                  max_roles=config.get("notifications", {}).get("max_roles_per_email")),
-            )
+            ))
         elif grouped:
             print(f"Baseline run: recorded {len(current)} current role(s) without email.")
         else:
@@ -2134,13 +2288,14 @@ def main():
             for index, batch in enumerate(batches, 1):
                 batch_count = sum(len(v) for v in batch.values())
                 suffix = f" ({index}/{len(batches)})" if len(batches) > 1 else ""
-                send_email(
+                messages.append((
                     f"[Internship Watcher] {batch_count} newly discovered role(s){suffix}",
                     build_email_html(batch, filters=filters),
-                )
+                ))
         else:
             print("No new roles this run.")
 
+    stage_state(new_seen, messages)
     # Only rewrite authoritative snapshots after a complete, healthy sweep.
     # A failed verified ATS could otherwise make open roles appear closed.
     critical_failures.extend(
@@ -2167,7 +2322,6 @@ def main():
         for k, _ in top[:5]:
             print(f"    e.g. {k}: " + " | ".join(DROP_SAMPLES[k]))
 
-    save_json(SEEN_FILE, new_seen)
     summary = (
         f"## Internship watcher\n\n"
         f"- Sources attempted: {attempted_sources}\n"
@@ -2195,5 +2349,21 @@ def main():
     print(f"State saved: {len(new_seen)} known role(s).")
 
 
+def main(mode="all", *, retry_uncertain=False):
+    if mode != "deliver":
+        stage_watcher()
+    if mode != "stage":
+        deliver_pending_mail(retry_uncertain=retry_uncertain)
+
+
 if __name__ == "__main__":
-    main()
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--mode", choices=("all", "stage", "deliver"), default="all")
+    cli.add_argument("--retry-uncertain", action="store_true",
+                     help="retry retained ambiguous batches after checking the recipient inbox")
+    options = cli.parse_args()
+    try:
+        main(options.mode, retry_uncertain=options.retry_uncertain)
+    except MailDeliveryError as e:
+        print(f"{e}; batches without an acknowledgment remain staged.", file=sys.stderr)
+        sys.exit(1)

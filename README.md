@@ -173,3 +173,33 @@ independently alert if the last scheduled run is more than six hours old; compar
 the actual run timestamps, not the workflow's green badge. Manual dispatch remains
 a recovery option for the owner, not a scheduling guarantee. Don't automatically
 trigger the same failing task repeatedly.
+
+## Recovering notifications after SMTP failures
+
+The watcher stores the intended email batches and the corresponding discovery
+history together in one atomic JSON checkpoint. Old history files are read as-is
+and start with an empty queue. On GitHub Actions, the watcher verifies an exact
+prepared cache entry before attempting SMTP, then saves and verifies an updated
+checkpoint even if delivery fails partway through. Each SMTP-accepted batch is
+acknowledged locally before the next one is attempted; unacknowledged batches
+survive into later runs, even when their roles disappear from the source. The
+existing lower-priority filtering and per-sweep cap still determine which
+matches are intended for notification.
+
+A transient connection or login failure retries once before any message data
+is sent. An explicit refusal leaves the batch pending. A disconnect during
+sending can leave acceptance unknown. The same batch uses the same Message-ID
+on replay, but SMTP has no exactly-once guarantee and an inbox may still show
+duplicates. After two recorded uncertain outcomes, a batch is retained for
+manual review rather than automatically replayed indefinitely. Once you have
+checked the dedicated inbox, the workflow's optional `retry_uncertain` input
+allows deliberate replay, which can produce a duplicate if the first send
+was accepted. No recipient addresses or SMTP credentials are kept in the cache.
+
+A forcibly terminated runner after SMTP acceptance, or an unavailable final
+checkpoint, can replay already accepted messages from the prepared checkpoint.
+Actions cache is subject to retention and eviction, not a permanent mail store.
+Keep using the current cache when migrating, and do not clear it to retry a
+message. The failed pre-outbox run disconnected at SMTP login before state was
+saved, so its new roles may be rediscovered from the legacy checkpoint if
+the sources still list them. The outbox is not a historical backfill.
