@@ -21,6 +21,7 @@ import smtplib
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from email.utils import parsedate_to_datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from html import escape, unescape
@@ -135,11 +136,44 @@ def _is_generic_internship_title(title):
     ))
 
 
-def _workday_job_description(host, tenant, site, path):
+def _workday_retry_seconds(response, now=None):
+    """Return a bounded wait; never retry before Workday's Retry-After."""
+    if getattr(response, "status_code", None) not in (429, 503):
+        return None
+    header = (response.headers.get("Retry-After") or "").strip()
+    if not header:
+        return 2
+    try:
+        if header.isascii() and header.isdecimal():
+            wait = int(header)
+        else:
+            deadline = parsedate_to_datetime(header)
+            if deadline.tzinfo is None:
+                return None
+            wait = deadline.timestamp() - (time.time() if now is None else now)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    # No immediate loop, and don't occupy this sweep for a long provider cooldown.
+    return max(1, wait) if wait <= 10 else None
+
+
+def _workday_request(*, retry_available, request, **kwargs):
+    """One retry across a board's read-only requests, not one per page."""
+    response = request(**kwargs)
+    wait = _workday_retry_seconds(response) if retry_available[0] else None
+    if wait is not None:
+        retry_available[0] = False
+        time.sleep(wait)
+        response = request(**kwargs)
+    response.raise_for_status()
+    return response
+
+
+def _workday_job_description(host, tenant, site, path, retry_available):
     """Read one public Workday detail record and reduce its HTML description."""
     detail_url = f"https://{host}/wday/cxs/{tenant}/{site}{path}"
-    r = requests.get(detail_url, headers=HEADERS, timeout=TIMEOUT)
-    r.raise_for_status()
+    r = _workday_request(retry_available=retry_available, request=requests.get,
+                         url=detail_url, headers=HEADERS, timeout=TIMEOUT)
     info = r.json().get("jobPostingInfo", {}) or {}
     raw = info.get("jobDescription", "") or ""
     content = re.sub(r"\s+", " ", unescape(re.sub(r"(?s)<[^>]+>", " ", raw))).strip()
@@ -165,18 +199,20 @@ def fetch_workday(firm):
     total = None
     max_pages = int(firm.get("max_pages", 25))
     hydrated = 0
+    retry_available = [True]
     max_hydrated = int(firm.get("max_hydrated_descriptions", 25))
     for _ in range(max_pages):
-        r = requests.post(
-            api,
+        r = _workday_request(
+            retry_available=retry_available, request=requests.post, url=api,
             json={"appliedFacets": {}, "limit": limit, "offset": offset,
                   "searchText": firm.get("search_text", "")},
             headers=HEADERS,
             timeout=TIMEOUT,
         )
-        r.raise_for_status()
         data = r.json()
-        postings = data.get("jobPostings", []) or []
+        postings = data.get("jobPostings")
+        if not isinstance(postings, list):
+            raise ValueError("invalid Workday listing schema")
         if total is None:
             total = data.get("total", 0)
         for p in postings:
@@ -188,11 +224,17 @@ def fetch_workday(firm):
             broad_program = _is_generic_internship_title(title)
             if path and broad_program and hydrated < max_hydrated:
                 try:
-                    content, detail_location = _workday_job_description(
-                        host, tenant, site, path)
-                    location = detail_location or location
                     hydrated += 1
-                except Exception as e:  # noqa: BLE001 -- one detail must not kill a board
+                    content, detail_location = _workday_job_description(
+                        host, tenant, site, path, retry_available)
+                    location = detail_location or location
+                except Exception as e:  # one detail must not kill a board
+                    response = getattr(e, "response", None)
+                    if getattr(response, "status_code", None) in (429, 503):
+                        max_hydrated = hydrated  # stop issuing optional detail requests
+                        if getattr(response, "status_code", None) == 429:
+                            # Stop polling this board rather than ignore a detail throttle.
+                            raise
                     print(f"    {firm.get('name', host)} detail skipped: {e}")
             out.append({
                 "id": path or (p.get("title", "") or ""),
@@ -1947,9 +1989,27 @@ def main():
     must_cover = set(source_policy.get("must_cover", []))
     must_cover_status = {name: "not attempted" for name in must_cover}
 
-    # Direct ATS records have richer descriptions and authoritative URLs.
-    for firm in sorted(config.get("firms", []),
-                       key=lambda f: f.get("ats") in ("github_md", "github_json")):
+    tracker_kinds = {"github_md", "github_json"}
+    # Fetch required trackers up front so a slow board cannot starve discovery.
+    # Rank direct ATS records before trackers so authoritative URLs/details win.
+    ordered_firms = sorted(config.get("firms", []), key=lambda f: (
+        f.get("ats") in tracker_kinds, f.get("name") not in must_cover))
+    prefetched = {}
+    for firm in ordered_firms:
+        name = firm.get("name")
+        if not (name in must_cover and firm.get("ats") in tracker_kinds
+                and firm.get("enabled", True) and not _is_digest_source(firm)):
+            continue
+        if name not in enabled_names and (name in disabled_names or name.startswith(disabled_prefixes)):
+            continue
+        if time.time() - started > run_budget:
+            break
+        try:
+            prefetched[name] = FETCHERS[firm["ats"]](firm)
+        except Exception as e:
+            prefetched[name] = e
+
+    for firm in ordered_firms:
         if not firm.get("enabled", True):
             continue
         # Competitions, scholarships, events, and programs belong only in the
@@ -1959,10 +2019,11 @@ def main():
         name = firm.get("name", "?")
         if name not in enabled_names and (name in disabled_names or name.startswith(disabled_prefixes)):
             continue
-        if time.time() - started > run_budget:
-            print("  ! run budget hit -- skipping remaining sources this run")
+        if name not in prefetched and time.time() - started > run_budget:
+            if sweep_complete:
+                print("  ! run budget hit -- skipping unfetched sources this run")
             sweep_complete = False
-            break
+            continue
         fetcher = FETCHERS.get(firm.get("ats"))
         if not fetcher:
             print(f"  - {name}: skipped (unknown ats '{firm.get('ats')}')")
@@ -1972,11 +2033,17 @@ def main():
         if name in must_cover:
             must_cover_status[name] = "attempted"
         try:
-            jobs = fetcher(firm)
+            if name in prefetched:
+                result = prefetched[name]
+                if isinstance(result, Exception):
+                    raise result
+                jobs = result
+            else:
+                jobs = fetcher(firm)
         except Exception as e:  # noqa: BLE001 -- skip any firm that errors, never crash
             print(f"  x {name} skipped: {e}")
             failed_sources.append(name)
-            if firm.get("critical", False):
+            if firm.get("critical", False) or name in must_cover:
                 critical_failures.append(name)
             if name in must_cover:
                 must_cover_status[name] = f"failed: {e}"
@@ -2076,6 +2143,9 @@ def main():
 
     # Only rewrite authoritative snapshots after a complete, healthy sweep.
     # A failed verified ATS could otherwise make open roles appear closed.
+    critical_failures.extend(
+        f"{name} not attempted" for name, status in must_cover_status.items()
+        if status == "not attempted")
     if critical_failures:
         sweep_complete = False
         print("  ! degraded sweep; verified source failure(s): "
@@ -2114,6 +2184,10 @@ def main():
     if failed_sources:
         summary += "\n### Failed sources\n\n" + "".join(f"- {name}\n" for name in failed_sources)
     print(summary)
+    if not sweep_complete and os.environ.get("GITHUB_ACTIONS") == "true":
+        # Keep a nonfatal warning: healthy-source notifications and state still succeeded.
+        print("::warning title=Partial internship coverage::One or more priority sources "
+              "were unhealthy or the sweep exceeded its budget. See the run summary.")
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:
         with open(summary_path, "a", encoding="utf-8") as fh:

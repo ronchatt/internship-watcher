@@ -130,3 +130,46 @@ state baselining, duplicate history, and degraded sweeps.
 ## License
 
 MIT
+
+## When coverage or cadence degrades
+
+A green Actions job means the command completed, not that every source worked.
+Check the run summary for the source checks. A priority-source failure or a sweep
+budget overrun produces an Actions warning. The watcher still remembers roles and
+sends new matches from healthy sources; it does not replace the last complete
+reports with partial results. Required GitHub trackers are fetched before slower
+boards but processed after direct ATS results, preserving authoritative links
+and descriptions when both sources list the same role.
+
+Workday read requests permit at most one retry per board for HTTP 429 or 503.
+The retry honors short `Retry-After` values, including HTTP dates, and skips waits
+over 10 seconds instead of retrying early. Forbidden or permanent errors are not
+retried. In particular, repeated 429s remain failures, not a reason to make
+more requests or bypass the site's controls. Independently verify priority
+employers against their public [NVIDIA jobs](https://jobs.nvidia.com/careers)
+and [Boeing internships](https://jobs.boeing.com/internships) listings when their
+Workday feeds are unhealthy. A public landing page or search index is not proof
+that a particular requisition is currently open.
+
+Run #549 attempted 94 sources; 27 failed:
+
+| Failure | Count | Next action |
+| --- | ---: | --- |
+| Workday HTTP 429 | 8 | Bounded retry; independently verify priority employers if throttling persists. |
+| HTTP 404 | 8 | Refresh JPL, MIT Lincoln, BlackRock, and RBC URLs; migrate Old Mission, Kraken, and Plaid to their current Ashby feeds. The Bessemer Fellows board remains unresolved. |
+| HTTP 403 | 4 | Do not retry automatically; check approved public sources separately. |
+| Other HTTP 400/405/406 | 3 | Confirm the provider's supported public route before a connector change. |
+| Unsupported tracker schema | 2 | Require a representative fixture and parser support before treating them as healthy. |
+| Stale NREIP DNS | 1 | Refresh the NREIP URL to the program's verified current page. |
+| Missing USAJOBS credentials | 1 | Owner must configure `USAJOBS_API_KEY` and `USAJOBS_EMAIL` securely in Actions. |
+
+The schedule is deliberately at minute 17 every three hours UTC. [GitHub
+documents](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
+that scheduled jobs can be delayed or dropped. In the November 27–December 3
+sample, the 11 intervals between scheduled runs ranged from approximately 6.1
+to 23.7 hours; the jobs themselves were short. No evidence points to the watcher
+code as the reason these triggers arrived late. Keep the existing offset and
+independently alert if the last scheduled run is more than six hours old; compare
+the actual run timestamps, not the workflow's green badge. Manual dispatch remains
+a recovery option for the owner, not a scheduling guarantee. Don't automatically
+trigger the same failing task repeatedly.
