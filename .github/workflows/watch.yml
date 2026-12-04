@@ -19,6 +19,11 @@ on:
         options:
           - internships   # full Spring/Summer 2027 sweep
           - digest        # optional competitions/programs digest
+      retry_uncertain:
+        description: Retry quarantined mail after checking the dedicated inbox
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -50,8 +55,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: state
-          key: watcher-state-${{ github.run_id }}
+          key: watcher-state-v2-${{ github.run_id }}-${{ github.run_attempt }}-restore
           restore-keys: |
+            watcher-state-v2-
             watcher-state-
 
       - name: Load private configuration
@@ -65,13 +71,8 @@ jobs:
             echo "No private configuration secret set; using neutral public defaults."
           fi
 
-      - name: Run watcher
+      - name: Discover and stage watcher batches
         env:
-          SMTP_HOST: ${{ secrets.SMTP_HOST }}
-          SMTP_PORT: ${{ secrets.SMTP_PORT }}
-          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
-          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-          EMAIL_TO: ${{ secrets.EMAIL_TO }}
           USAJOBS_API_KEY: ${{ secrets.USAJOBS_API_KEY }}
           USAJOBS_EMAIL: ${{ secrets.USAJOBS_EMAIL }}
           PRIVATE_CONFIG_FILE: config.private.json
@@ -80,11 +81,65 @@ jobs:
           TOP_PICKS_FILE: state/TOP_PICKS.md
           # The optional competitions digest is manual-only.
           DIGEST_MODE: ${{ github.event.inputs.mode == 'digest' && '1' || '0' }}
-        run: python watcher.py
+        run: python watcher.py --mode stage
 
-      - name: Save private watcher state
-        if: ${{ always() && hashFiles('state/seen_jobs.json') != '' }}
+      # Never send against discovery state that has not been checkpointed.
+      # In particular, cache/save may only warn on a backend failure.
+      - name: Save prepared notification checkpoint
         uses: actions/cache/save@v4
         with:
           path: state
-          key: watcher-state-${{ github.run_id }}
+          key: watcher-state-v2-${{ github.run_id }}-${{ github.run_attempt }}-prepared
+
+      - name: Verify prepared notification checkpoint
+        id: prepared
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: watcher-state-v2-${{ github.run_id }}-${{ github.run_attempt }}-prepared
+          lookup-only: true
+
+      - name: Stop if the checkpoint is missing
+        if: steps.prepared.outputs.cache-hit != 'true'
+        run: |
+          echo "::error::Could not verify staged notification state; no SMTP attempt was made."
+          exit 1
+
+      - name: Deliver staged watcher batches
+        id: deliver
+        env:
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          SEEN_FILE: state/seen_jobs.json
+          RETRY_UNCERTAIN: ${{ github.event_name == 'workflow_dispatch' && inputs.retry_uncertain && '1' || '0' }}
+        run: |
+          if [ "$RETRY_UNCERTAIN" = "1" ]; then
+            python watcher.py --mode deliver --retry-uncertain
+          else
+            python watcher.py --mode deliver
+          fi
+
+      - name: Save delivery acknowledgment checkpoint
+        if: ${{ always() && !cancelled() && (steps.deliver.outcome == 'success' || steps.deliver.outcome == 'failure') }}
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: watcher-state-v2-${{ github.run_id }}-${{ github.run_attempt }}-acknowledged
+
+      - name: Verify delivery acknowledgment checkpoint
+        if: ${{ always() && !cancelled() && (steps.deliver.outcome == 'success' || steps.deliver.outcome == 'failure') }}
+        id: acknowledged
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: watcher-state-v2-${{ github.run_id }}-${{ github.run_attempt }}-acknowledged
+          lookup-only: true
+
+      - name: Flag recovery with the prepared checkpoint
+        if: ${{ always() && !cancelled() && (steps.deliver.outcome == 'success' || steps.deliver.outcome == 'failure') && steps.acknowledged.outputs.cache-hit != 'true' }}
+        run: |
+          echo "::error::Acknowledgment checkpoint unverified; the prepared queue will be recovered and accepted messages may repeat."
+          exit 1

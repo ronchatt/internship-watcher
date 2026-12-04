@@ -312,7 +312,7 @@
     "max_lower_tier_roles_per_sweep": 25
   },
   "source_policy": {
-    "must_cover": ["Roblox", "Boeing", "Capital One", "Tracker: Simplify Summer2027"],
+    "must_cover": ["Roblox", "Boeing", "Capital One", "NVIDIA", "Tracker: Simplify Summer2027"],
     "disabled_name_prefixes": ["Quant:", "Quant SPA:"],
     "enabled_names": [
       "Hudson River Trading", "Optiver (US)", "Optiver (Campus)", "IMC Trading",
@@ -692,7 +692,7 @@
     {
       "name": "Page: MIT Lincoln Laboratory",
       "ats": "pagewatch",
-      "url": "https://www.ll.mit.edu/careers/entry-professionals/internships-cooperative-programs",
+      "url": "https://www.ll.mit.edu/careers/student-opportunities/summer-research-program",
       "watch_keywords": [
         "2027",
         "apply"
@@ -793,7 +793,7 @@
     {
       "name": "Page: JPL internships",
       "ats": "pagewatch",
-      "url": "https://www.jpl.nasa.gov/careers/internships/",
+      "url": "https://www.jpl.nasa.gov/edu/internships/apply/jpl-summer-internship-program/",
       "watch_keywords": [
         "2027",
         "apply"
@@ -879,7 +879,7 @@
     {
       "name": "Page: NREIP",
       "ats": "pagewatch",
-      "url": "https://nreip.asee.org/",
+      "url": "https://www.navalsteminterns.us/internships/nreip/",
       "watch_keywords": [
         "2027",
         "application",
@@ -1075,7 +1075,7 @@
     {
       "name": "Lab: NREIP (Navy research)",
       "ats": "pagewatch",
-      "url": "https://navalsteminterns.us/nreip/",
+      "url": "https://www.navalsteminterns.us/internships/nreip/",
       "watch_keywords": [
         "2027",
         "application",
@@ -1839,8 +1839,8 @@
     },
     {
       "name": "Quant: Old Mission",
-      "ats": "greenhouse",
-      "token": "oldmissioncapital",
+      "ats": "ashby",
+      "token": "old-mission-capital",
       "verified": true
     },
     {
@@ -2197,8 +2197,8 @@
     },
     {
       "name": "Quant/Tech: Kraken",
-      "ats": "lever",
-      "token": "kraken",
+      "ats": "ashby",
+      "token": "kraken.com",
       "verified": true
     },
     {
@@ -2239,7 +2239,7 @@
     },
     {
       "name": "Quant/Tech: Plaid",
-      "ats": "lever",
+      "ats": "ashby",
       "token": "plaid",
       "verified": true
     },
@@ -2292,7 +2292,7 @@
     {
       "name": "Firm SPA: BlackRock",
       "ats": "pagewatch",
-      "url": "https://careers.blackrock.com/students/",
+      "url": "https://careers.blackrock.com/students-and-graduates-americas",
       "watch_keywords": [
         "intern",
         "2027",
@@ -2314,7 +2314,7 @@
     {
       "name": "Firm SPA: RBC Capital Markets",
       "ats": "pagewatch",
-      "url": "https://jobs.rbc.com/ca/en/campus",
+      "url": "https://www.rbccm.com/en/careers/co-op-internships",
       "watch_keywords": [
         "intern",
         "2027",

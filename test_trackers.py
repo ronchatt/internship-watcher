@@ -59,11 +59,14 @@ class TrackerTests(unittest.TestCase):
             self.assertEqual(watcher.canonical_job_key('a', {'url': a}), watcher.canonical_job_key('b', {'url': b}))
 
     def sweep(self, config, state, jobs):
-        saved = {}
+        saved = copy.deepcopy(state)
+        def persist(path, value):
+            saved.clear()
+            saved.update(copy.deepcopy(value))
         with patch.object(watcher, 'load_config', return_value=config), \
-             patch.object(watcher, 'load_json', return_value=state), \
+             patch.object(watcher, 'load_seen_state', side_effect=lambda: copy.deepcopy(saved)), \
              patch.dict(watcher.FETCHERS, {'github_md': lambda f: copy.deepcopy(jobs)}), \
-             patch.object(watcher, 'save_json', side_effect=lambda path, value: saved.update(value)), \
+             patch.object(watcher, 'save_json', side_effect=persist), \
              patch.object(watcher, 'write_open_roles') as report, \
              patch.object(watcher, 'write_top_picks'), \
              patch.object(watcher, 'send_email') as email, patch.object(watcher.time, 'sleep'):
@@ -95,7 +98,7 @@ class TrackerTests(unittest.TestCase):
     def test_failure_does_not_warm_or_replace_reports(self):
         config = {'firms': [{'name': 'Tracker', 'ats': 'github_md', 'critical': True}]}
         with patch.object(watcher, 'load_config', return_value=config), \
-             patch.object(watcher, 'load_json', return_value={}), \
+             patch.object(watcher, 'load_seen_state', return_value={}), \
              patch.dict(watcher.FETCHERS, {'github_md': lambda f: self.parse('invalid')}), \
              patch.object(watcher, 'save_json') as save, \
              patch.object(watcher, 'write_open_roles') as report, \
