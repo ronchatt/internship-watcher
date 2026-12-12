@@ -203,3 +203,13 @@ Keep using the current cache when migrating, and do not clear it to retry a
 message. The failed pre-outbox run disconnected at SMTP login before state was
 saved, so its new roles may be rediscovered from the legacy checkpoint if
 the sources still list them. The outbox is not a historical backfill.
+
+## Fall 2027 manual-application digest
+
+Fall discovery shares the existing three-hour sweep and official employer feeds. It uses posting-level term evidence and rounds of bounded Workday detail lookups. Tracker labels, generic 2027 titles, and recruiting dates cannot verify a Fall opportunity. Explicitly offered multi-term roles can appear in both streams. Fall-only roles are routed out of the legacy digest when Fall is enabled.
+
+Fall alerts use the subject `[Internship Watcher] Fall 2027 Internships`. The digest prioritizes published $50+/hour and $40+/hour roles (range midpoint), while retaining roles with strong technical work or employer upside at lower or undisclosed pay. Each alert is for a manual application. Fall availability must be confirmed separately.
+
+Enable Fall with `fall_2027.enabled` in the existing private configuration overlay. Keep its candidate criteria and fit notes under `fall_2027.candidate` and `fall_2027.fit_notes` so they apply independently of legacy preferences. The first enabled sweep can alert on currently open verified opportunities. Fall has separate canonical posting history within the existing atomic state file, and its batches use the existing checkpoint, SMTP retry and quarantine flow. A failed Fall delivery remains in the durable outbox. Existing legacy history and queued messages carry forward. The configured digest cap limits each sweep and leaves still-open matches beyond the cap eligible on a later sweep.
+
+Before enabling, confirm the downstream Summer automation uses an allowlist for its existing legacy subject pattern and rejects the Fall subject before extracting links. The broad `[Internship Watcher]` prefix is shared. Preview using `python watcher.py --mode stage` against a temporary copy of state with no SMTP access. Keep the production state cache and private configuration intact.

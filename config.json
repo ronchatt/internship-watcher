@@ -1,4 +1,11 @@
 {
+  "fall_2027": {
+    "enabled": false,
+    "max_roles_per_digest": 12,
+    "preferred_companies": ["NVIDIA", "Apple", "Google", "Meta", "Microsoft", "Amazon", "Netflix", "OpenAI", "Anthropic", "Databricks", "Snowflake", "Cloudflare", "Stripe", "Ramp", "Palantir", "Anduril", "SpaceX", "Tesla", "AMD", "Arm", "Intel", "Qualcomm", "Broadcom", "Samsung", "Cadence", "Synopsys", "Skydio", "Zipline", "Waymo", "Roblox", "Jane Street", "Hudson River Trading", "Jane Street Capital"],
+    "preferred_locations": ["Bay Area", "San Francisco", "San Jose", "Santa Clara", "Mountain View", "Palo Alto", "Seattle", "Bellevue", "Redmond", "Los Angeles", "El Segundo", "Washington, DC", "Washington, D.C.", "Arlington", "New York", "NYC", "Chicago", "Austin"],
+    "candidate": {}
+  },
   "filters": {
     "title_keywords": [
       "intern",
