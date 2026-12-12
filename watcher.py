@@ -15,6 +15,8 @@ reports live under state/. Email uses credentials from environment variables.
 """
 
 import argparse
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -116,7 +118,20 @@ def load_config():
     if not config:
         return None
     private = load_json(PRIVATE_CONFIG_FILE, {})
-    return merge_config(config, private)
+    config = merge_config(config, private)
+    encoded_fall = os.environ.get("FALL_PRIVATE_CONFIG_B64")
+    if not encoded_fall:
+        return config
+    try:
+        overlay = json.loads(base64.b64decode(encoded_fall, validate=True))
+        if not isinstance(overlay, dict) or not isinstance(overlay.get("fall_2027"), dict):
+            raise ValueError("Missing Fall 2027 configuration")
+    except (binascii.Error, ValueError):
+        print("Warning: invalid Fall 2027 private profile; using the existing configuration.",
+              file=sys.stderr)
+        return config
+    print("Fall 2027 private configuration loaded.")
+    return merge_config(config, {"fall_2027": overlay["fall_2027"]})
 
 
 # ----------------------------- board fetchers ------------------------------ #

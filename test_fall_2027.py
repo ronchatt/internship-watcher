@@ -1,3 +1,4 @@
+import base64
 import copy
 import json
 import os
@@ -16,6 +17,28 @@ def posting(title, number=1, body="", **fields):
         "id": str(number), "url": f"https://boards.greenhouse.io/example/jobs/{number}",
         "content": body, **fields,
     }
+
+
+class FallPrivateConfigTests(unittest.TestCase):
+    def test_fall_secret_only_overlays_fall_settings(self):
+        public = {"fall_2027": {"enabled": False}, "filters": {"years": [2027]}}
+        private = {"profile": {"gpa": 3.3}}
+        overlay = {"fall_2027": {"enabled": True, "candidate": {"gpa": 3.4}},
+                   "profile": {"gpa": 4.0}, "filters": {"years": [2028]}}
+        encoded = base64.b64encode(json.dumps(overlay).encode()).decode()
+        with patch.dict(os.environ, {"FALL_PRIVATE_CONFIG_B64": encoded}), patch.object(
+                watcher, "load_json", side_effect=[public, private]):
+            settings = watcher.load_config()
+        self.assertEqual(settings["profile"], private["profile"])
+        self.assertEqual(settings["filters"], public["filters"])
+        self.assertEqual(settings["fall_2027"], overlay["fall_2027"])
+
+    def test_invalid_fall_secret_keeps_existing_settings(self):
+        public = {"fall_2027": {"enabled": False}}
+        private = {"profile": {"gpa": 3.3}}
+        with patch.dict(os.environ, {"FALL_PRIVATE_CONFIG_B64": "invalid!"}), patch.object(
+                watcher, "load_json", side_effect=[public, private]):
+            self.assertEqual(watcher.load_config(), public | private)
 
 
 class FallTermTests(unittest.TestCase):
