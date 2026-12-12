@@ -15,6 +15,8 @@ reports live under state/. Email uses credentials from environment variables.
 """
 
 import argparse
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -32,6 +34,8 @@ from html import escape, unescape
 from urllib.parse import urljoin, urlsplit, urlunsplit, parse_qsl, urlencode
 
 import requests
+
+import fall_2027
 
 CONFIG_FILE = os.environ.get("CONFIG_FILE", "config.json")
 PRIVATE_CONFIG_FILE = os.environ.get("PRIVATE_CONFIG_FILE", "config.private.json")
@@ -114,7 +118,20 @@ def load_config():
     if not config:
         return None
     private = load_json(PRIVATE_CONFIG_FILE, {})
-    return merge_config(config, private)
+    config = merge_config(config, private)
+    encoded_fall = os.environ.get("FALL_PRIVATE_CONFIG_B64")
+    if not encoded_fall:
+        return config
+    try:
+        overlay = json.loads(base64.b64decode(encoded_fall, validate=True))
+        if not isinstance(overlay, dict) or not isinstance(overlay.get("fall_2027"), dict):
+            raise ValueError("Missing Fall 2027 configuration")
+    except (binascii.Error, ValueError):
+        print("Warning: invalid Fall 2027 private profile; using the existing configuration.",
+              file=sys.stderr)
+        return config
+    print("Fall 2027 private configuration loaded.")
+    return merge_config(config, {"fall_2027": overlay["fall_2027"]})
 
 
 # ----------------------------- board fetchers ------------------------------ #
@@ -134,6 +151,7 @@ def fetch_greenhouse(firm):
             "location": (j.get("location") or {}).get("name", "") or "",
             "url": j.get("absolute_url", "") or "",
             "content": (j.get("content", "") or "").lower(),
+            "req_id": j.get("requisition_id"),
         })
     return out
 
@@ -151,6 +169,7 @@ def fetch_lever(firm):
             "title": j.get("text", "") or "",
             "location": cats.get("location", "") or "",
             "url": j.get("hostedUrl", "") or "",
+            "apply_url": j.get("applyUrl"),
             "content": (j.get("descriptionPlain", "") or "").lower(),
         })
     return out
@@ -275,6 +294,7 @@ def fetch_workday(firm):
                 "url": link,
                 "content": content,
                 "broad_program": broad_program,
+                "req_id": (p.get("bulletFields") or [None])[0],
             })
         offset += limit
         if not postings or (total is not None and offset >= total):
@@ -450,6 +470,7 @@ def fetch_ashby(firm):
             "title": j.get("title", "") or "",
             "location": j.get("location", "") or "",
             "url": j.get("jobUrl") or j.get("applyUrl") or "",
+            "apply_url": j.get("applyUrl"),
             "content": (j.get("descriptionPlain", "") or "").lower(),
         })
     return out
@@ -1126,7 +1147,7 @@ def canonicalize_seen_state(seen):
     """Migrate legacy URL keys without making existing roles look newly opened."""
     migrated = {}
     for key, record in seen.items():
-        if key.startswith(PW_PREFIX) or not isinstance(record, dict):
+        if key == fall_2027.STATE_KEY or key.startswith(PW_PREFIX) or not isinstance(record, dict):
             migrated[key] = record
             continue
         url = record.get("url") or (key if key.startswith("http") else "")
@@ -2101,6 +2122,48 @@ def stage_weekly_digest():
 
 
 # ----------------------------- main ---------------------------------------- #
+def collect_fall_match(matches, key, job, term, settings):
+    if not fall_2027.direct_link(job) or not _is_us_job(job):
+        return
+    clean_job = dict(job, content=fall_2027.description(job))
+    eligibility = fall_2027.assess_candidate(
+        clean_job, settings["candidate"], assess_eligibility)
+    match = fall_2027.select(clean_job, term, settings, eligibility,
+                             _hourly_compensation_range(clean_job))
+    if match:
+        previous = matches.get(key)
+        if previous is None or match["rank"] >= previous["rank"]:
+            matches[key] = match
+
+
+def hydrate_fall_workday(candidates):
+    """Bound additional detail calls and leave existing legacy fetches untouched."""
+    if not candidates:
+        return []
+    by_board = {}
+    for _, firm, job in sorted(candidates, key=lambda candidate: candidate[0]):
+        if str(job["id"]).startswith("/job/"):
+            board = (firm["host"], firm["tenant"], firm["site"])
+            jobs = by_board.setdefault(board, [])
+            if len(jobs) < 2:
+                jobs.append((firm["name"], job))
+
+    def read_board(entry):
+        (host, tenant, site), jobs = entry
+        for name, job in jobs:
+            try:
+                content, location = _workday_job_description(
+                    host, tenant, site, job["id"], [False])
+            except (requests.RequestException, ValueError) as error:
+                print(f"  Fall Workday detail unavailable for {name}: {error}")
+                break
+            yield name, dict(job, content=content, location=location or job["location"])
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = pool.map(lambda board: list(read_board(board)), list(by_board.items())[:6])
+        return [record for board in results for record in board]
+
+
 def stage_watcher():
     if os.environ.get("DIGEST_MODE") == "1":
         stage_weekly_digest()
@@ -2121,7 +2184,13 @@ def stage_watcher():
     # Normalize legacy/locale-variant URLs before comparing this sweep so a
     # different ATS presentation cannot masquerade as a newly opened role.
     seen = canonicalize_seen_state(load_seen_state())
-    first_run = not any(key != OUTBOX_KEY for key in seen)
+    first_run = not any(key not in {OUTBOX_KEY, fall_2027.STATE_KEY} for key in seen)
+    fall_settings = config.get("fall_2027", {})
+    fall_enabled = fall_settings.get("enabled") is True
+    fall_matches = {}
+    fall_only_keys = set()
+    official_legacy_keys = set()
+    fall_detail_jobs = []
 
     current = {}        # key -> job (everything relevant right now)
     grouped_new = {}    # firm -> [jobs] (relevant AND not seen before)
@@ -2216,7 +2285,30 @@ def stage_watcher():
 
         for j in jobs:
             j.setdefault("company", name)
-        relevant = [j for j in jobs if j.get("bypass_filters") or is_relevant(j, filters)]
+        if fall_enabled:
+            legacy_jobs = []
+            for job in jobs:
+                official = firm["ats"] in fall_2027.OFFICIAL_FEEDS
+                evidence = job if official else dict(job, content="")
+                term = fall_2027.fall_term(evidence) if fall_2027.is_internship(job) else None
+                key = canonical_job_key(name, job)
+                legacy_term = term and fall_2027.has_legacy_term(term, filters.get("years", []))
+                if official:
+                    if (firm["ats"] == "workday" and not job.get("content")
+                            and (term or fall_2027.needs_workday_detail(job))):
+                        fall_detail_jobs.append((term is None, firm, job))
+                    if (legacy_term or
+                            (not term and fall_2027.OTHER_TERM.search(job["title"]))):
+                        official_legacy_keys.add(key)
+                    if term:
+                        collect_fall_match(fall_matches, key, job, term, fall_settings)
+                if term and not legacy_term:
+                    fall_only_keys.add(key)
+                    continue
+                legacy_jobs.append(job)
+        else:
+            legacy_jobs = jobs
+        relevant = [j for j in legacy_jobs if j.get("bypass_filters") or is_relevant(j, filters)]
         # US-only scope: drop clearly non-US roles from everything
         # downstream (email, TOP_PICKS, OPEN_ROLES). Keep bypass alerts as-is.
         us_relevant = [j for j in relevant
@@ -2251,6 +2343,28 @@ def stage_watcher():
                 grouped_new.setdefault(name, []).append(j)
         warmed_sources.add(source_state_key)
         time.sleep(0.3)  # be polite between firms
+
+    for name, job in hydrate_fall_workday(fall_detail_jobs):
+        term = fall_2027.fall_term(job)
+        key = canonical_job_key(name, job)
+        if term:
+            fall_matches.pop(key, None)
+            collect_fall_match(fall_matches, key, job, term, fall_settings)
+            if fall_2027.has_legacy_term(term, filters.get("years", [])):
+                official_legacy_keys.add(key)
+            else:
+                fall_only_keys.add(key)
+        else:
+            fall_matches.pop(key, None)
+    fall_only_keys.difference_update(official_legacy_keys)
+    if fall_only_keys:
+        for key in fall_only_keys:
+            current.pop(key, None)
+            observed_keys.pop(key, None)
+        grouped_new = {
+            name: [job for job in jobs if canonical_job_key(name, job) not in fall_only_keys]
+            for name, jobs in grouped_new.items()
+        }
 
     # Remember everything currently relevant (merge so closed roles stay "seen")
     new_seen = dict(seen)
@@ -2294,6 +2408,20 @@ def stage_watcher():
                 ))
         else:
             print("No new roles this run.")
+
+    if fall_enabled:
+        fall_history = new_seen.get(fall_2027.STATE_KEY, {})
+        if not isinstance(fall_history, dict):
+            raise ValueError("Invalid Fall 2027 notification history")
+        new_matches = sorted(
+            ((key, match) for key, match in fall_matches.items() if key not in fall_history),
+            key=lambda entry: (entry[1]["rank"], entry[0]), reverse=True)
+        selected = new_matches[:max(0, fall_settings["max_roles_per_digest"])]
+        if selected:
+            messages.append((fall_2027.SUBJECT, fall_2027.digest([match for _, match in selected])))
+            new_seen[fall_2027.STATE_KEY] = {
+                **fall_history, **{key: match["job"]["title"] for key, match in selected},
+            }
 
     stage_state(new_seen, messages)
     # Only rewrite authoritative snapshots after a complete, healthy sweep.

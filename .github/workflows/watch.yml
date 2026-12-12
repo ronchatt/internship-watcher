@@ -73,6 +73,7 @@ jobs:
 
       - name: Discover and stage watcher batches
         env:
+          FALL_PRIVATE_CONFIG_B64: ${{ secrets.FALL_PRIVATE_CONFIG_B64 }}
           USAJOBS_API_KEY: ${{ secrets.USAJOBS_API_KEY }}
           USAJOBS_EMAIL: ${{ secrets.USAJOBS_EMAIL }}
           PRIVATE_CONFIG_FILE: config.private.json
