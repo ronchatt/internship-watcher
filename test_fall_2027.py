@@ -34,6 +34,11 @@ class FallTermTests(unittest.TestCase):
             with self.subTest(title=title, body=body):
                 self.assertEqual(fall.fall_term(posting(title, body=body))[1], mixed)
 
+    def test_mixed_role_needs_a_legacy_cycle_term_to_reach_the_legacy_stream(self):
+        next_summer = fall.fall_term(posting("Firmware Intern, Fall 2027 or Summer 2028"))
+        self.assertFalse(fall.has_legacy_term(next_summer, ["2027"]))
+        self.assertTrue(fall.has_legacy_term(next_summer, ["2027", "2028"]))
+
     def test_ambiguous_and_recruiting_terms(self):
         for title, body in [
             ("Software Engineering Intern 2027", ""),

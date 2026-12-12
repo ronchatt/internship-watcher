@@ -2277,16 +2277,17 @@ def stage_watcher():
                 evidence = job if official else dict(job, content="")
                 term = fall_2027.fall_term(evidence) if fall_2027.is_internship(job) else None
                 key = canonical_job_key(name, job)
+                legacy_term = term and fall_2027.has_legacy_term(term, filters.get("years", []))
                 if official:
                     if (firm["ats"] == "workday" and not job.get("content")
                             and (term or fall_2027.needs_workday_detail(job))):
                         fall_detail_jobs.append((term is None, firm, job))
-                    if ((term and term[1]) or
+                    if (legacy_term or
                             (not term and fall_2027.OTHER_TERM.search(job["title"]))):
                         official_legacy_keys.add(key)
                     if term:
                         collect_fall_match(fall_matches, key, job, term, fall_settings)
-                if term and not term[1]:
+                if term and not legacy_term:
                     fall_only_keys.add(key)
                     continue
                 legacy_jobs.append(job)
@@ -2334,7 +2335,7 @@ def stage_watcher():
         if term:
             fall_matches.pop(key, None)
             collect_fall_match(fall_matches, key, job, term, fall_settings)
-            if term[1]:
+            if fall_2027.has_legacy_term(term, filters.get("years", [])):
                 official_legacy_keys.add(key)
             else:
                 fall_only_keys.add(key)

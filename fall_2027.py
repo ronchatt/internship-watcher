@@ -14,7 +14,7 @@ OFFICIAL_FEEDS = {
 ROLE = r"\b(?:intern(?:ship)?s?|co[ -]?ops?|off[ -]cycle)\b"
 FALL = r"(?:fall|autumn)"
 TERM = re.compile(rf"\b(?:{FALL}[ -]+2027|2027[ -]+{FALL})\b", re.I)
-OTHER_TERM = re.compile(r"\b(?:spring|summer|winter)(?:[ -]+20\d{2})?\b", re.I)
+OTHER_TERM = re.compile(r"\b(?:spring|summer|winter)(?:[ -]+(20\d{2}))?\b", re.I)
 MULTI = re.compile(
     rf"\b(?:(?:spring|summer|winter)\s*(?:/|,|and|or|&)\s*{FALL}|"
     rf"{FALL}\s*(?:/|,|and|or|&)\s*(?:spring|summer|winter))[ -]+2027\b", re.I)
@@ -32,7 +32,7 @@ WORK_DATES = re.compile(
 DURATION = re.compile(r"\b\d{1,2}(?:\s*(?:[-–]|to)\s*\d{1,2})?\s*[- ]?\s*(?:weeks?|months?)\b", re.I)
 EXCLUDED = re.compile(
     r"\b(?:help[ -]?desk|desktop support|it support|information technology intern|"
-    r"human resources|hr intern|sales|marketing|technical recruiter|"
+    r"human resources|hr intern|it intern|sales|marketing|technical recruiter|"
     r"quantitative (?:research|trader)|unpaid)\b", re.I)
 
 # Domain, technical depth indicators, and fallback fit explanation.
@@ -139,13 +139,22 @@ def fall_term(job):
             return multi[0], True
         if OTHER_TERM.search(clause):
             if re.search(r"\b(?:terms? offered|available (?:in|for)|choose|either)\b", clause, re.I):
-                return explicit[0], True
+                return clause.strip(), True
             continue
         if not title_other:
             return explicit[0], False
         if re.search(r"\b(?:also available|also offered|also hiring)\b", clause, re.I):
-            return explicit[0], True
+            return f"{title} · {explicit[0]}", True
     return None
+
+
+def has_legacy_term(term, years):
+    """A mixed listing also needs a term in the existing legacy cycle."""
+    if not term[1]:
+        return False
+    years = {str(year) for year in years}
+    mentioned = list(OTHER_TERM.finditer(term[0]))
+    return not years or not mentioned or any((other[1] or "2027") in years for other in mentioned)
 
 
 def direct_link(job):
